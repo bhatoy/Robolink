@@ -10,10 +10,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip project and fix Kotlin BOM
+      - name: Unzip project and patch HC-05 RFCOMM fallback
         run: |
           unzip -o "RoboLink_Android_Project (2).zip"
           echo "dependencies { implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22') }" >> RoboLink_Android/app/build.gradle
+          python3 - << 'PY'
+          p = 'RoboLink_Android/app/src/main/java/com/robolink/controller/MainActivity.java'
+          s = open(p).read()
+          old = """            try {
+                          btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);
+                          btAdapter.cancelDiscovery();
+                          btSocket.connect();"""
+          old = "            try {\n                btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);\n                btAdapter.cancelDiscovery();\n                btSocket.connect();"
+          new = """            try {
+                          btAdapter.cancelDiscovery();
+                          IOException lastErr = null;
+                          BluetoothSocket[] attempts = new BluetoothSocket[3];
+                          try { attempts[0] = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID); } catch (Exception ignored) {}
+                          try { attempts[1] = device.createRfcommSocketToServiceRecord(SPP_UUID); } catch (Exception ignored) {}
+                          try { attempts[2] = (BluetoothSocket) device.getClass().getMethod("createRfcommSocket", int.class).invoke(device, 1); } catch (Exception ignored) {}
+                          boolean connected = false;
+                          for (BluetoothSocket candidate : attempts) {
+                              if (candidate == null) continue;
+                              try {
+                                  btSocket = candidate;
+                                  btSocket.connect();
+                                  connected = true;
+                                  break;
+                              } catch (IOException ex) {
+                                  lastErr = ex;
+                                  try { candidate.close(); } catch (IOException ignored) {}
+                              }
+                          }
+                          if (!connected) throw (lastErr != null ? lastErr : new IOException("All RFCOMM methods failed"));"""
+          assert old in s
+          s = s.replace(old, new, 1)
+          s = s.replace(
+              "Could not connect to HC-05. Make sure it is powered on.",
+              "HC-05 error: ' + (e.getMessage() != null ? e.getMessage().replace(\"'\", \"\") : 'failed') + '"
+          )
+          open(p, 'w').write(s)
+          PY
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
