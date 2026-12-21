@@ -10,44 +10,373 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip project and patch sequential HC-05 connect
+      - name: Unzip project and switch bridge to Native BLE
         run: |
           unzip -o "RoboLink_Android_Project (2).zip"
           echo "dependencies { implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22') }" >> RoboLink_Android/app/build.gradle
           python3 - << 'PY'
-          p = 'RoboLink_Android/app/src/main/java/com/robolink/controller/MainActivity.java'
-          s = open(p).read()
-          old = "            try {\n                btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);\n                btAdapter.cancelDiscovery();\n                btSocket.connect();"
-          new = """            try {
-                          try { btAdapter.cancelDiscovery(); } catch (Exception ignored) {}
-                          BluetoothDevice remote = btAdapter.getRemoteDevice(device.getAddress());
-                          IOException lastErr = null;
-                          boolean connected = false;
-                          for (int mode = 0; mode < 4 && !connected; mode++) {
-                              BluetoothSocket candidate = null;
-                              try {
-                                  if (mode == 0) candidate = remote.createRfcommSocketToServiceRecord(SPP_UUID);
-                                  else if (mode == 1) candidate = remote.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
-                                  else if (mode == 2) candidate = (BluetoothSocket) remote.getClass().getMethod("createInsecureRfcommSocket", int.class).invoke(remote, 1);
-                                  else candidate = (BluetoothSocket) remote.getClass().getMethod("createRfcommSocket", int.class).invoke(remote, 1);
-                                  if (candidate != null) {
-                                      candidate.connect();
-                                      btSocket = candidate;
-                                      connected = true;
+          hp = 'RoboLink_Android/app/src/main/assets/index.html'
+          h = open(hp, encoding='utf-8').read()
+          h = h.replace(
+              "async function connectRobotBLE() {",
+              "async function connectRobotBLE() {\n        if (window.AndroidBT) { window.AndroidBT.pickAndConnect(); return; }",
+              1
+          )
+          open(hp, 'w', encoding='utf-8').write(h)
+          PY
+          cat << 'JAVA' > RoboLink_Android/app/src/main/java/com/robolink/controller/MainActivity.java
+          package com.robolink.controller;
+
+          import android.Manifest;
+          import android.annotation.SuppressLint;
+          import android.bluetooth.BluetoothAdapter;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothGatt;
+          import android.bluetooth.BluetoothGattCallback;
+          import android.bluetooth.BluetoothGattCharacteristic;
+          import android.bluetooth.BluetoothGattDescriptor;
+          import android.bluetooth.BluetoothGattService;
+          import android.bluetooth.BluetoothProfile;
+          import android.bluetooth.le.BluetoothLeScanner;
+          import android.bluetooth.le.ScanCallback;
+          import android.bluetooth.le.ScanResult;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.speech.tts.TextToSpeech;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          import androidx.appcompat.app.AlertDialog;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.UUID;
+
+          public class MainActivity extends AppCompatActivity implements TextToSpeech.OnInitListener {
+
+              private static final UUID CCCD_UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+              private static final int REQ_PERMISSIONS = 101;
+
+              private WebView webView;
+              private BluetoothAdapter btAdapter;
+              private BluetoothGatt btGatt;
+              private BluetoothGattCharacteristic txChar;
+              private BluetoothGattCharacteristic rxChar;
+              private final Handler mainHandler = new Handler(Looper.getMainLooper());
+              private final StringBuilder rxBuffer = new StringBuilder();
+              private TextToSpeech tts;
+              private boolean ttsReady = false;
+
+              @SuppressLint("SetJavaScriptEnabled")
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  btAdapter = BluetoothAdapter.getDefaultAdapter();
+                  tts = new TextToSpeech(this, this);
+
+                  webView = new WebView(this);
+                  setContentView(webView);
+
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setMediaPlaybackRequiresUserGesture(false);
+
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          runOnUiThread(() -> request.grant(request.getResources()));
+                      }
+                  });
+
+                  webView.addJavascriptInterface(new RobotBridge(), "AndroidBT");
+                  webView.loadUrl("file:///android_asset/index.html");
+                  requestAppPermissions();
+              }
+
+              private void requestAppPermissions() {
+                  List<String> needed = new ArrayList<>();
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.RECORD_AUDIO);
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+                      }
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.BLUETOOTH_SCAN);
+                      }
+                  }
+                  if (!needed.isEmpty()) {
+                      ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQ_PERMISSIONS);
+                  }
+              }
+
+              @Override
+              public void onInit(int status) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      int res = tts.setLanguage(new Locale("en", "IN"));
+                      if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                          tts.setLanguage(Locale.US);
+                      }
+                      ttsReady = true;
+                  }
+              }
+
+              private void sendJs(String script) {
+                  runOnUiThread(() -> {
+                      if (webView != null) webView.evaluateJavascript(script, null);
+                  });
+              }
+
+              @SuppressLint("MissingPermission")
+              private void scanAndPickBleDevice() {
+                  if (btAdapter == null) {
+                      sendJs("window.onAndroidBTError && window.onAndroidBTError('Bluetooth not supported.');");
+                      return;
+                  }
+                  if (!btAdapter.isEnabled()) {
+                      startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
+                      return;
+                  }
+
+                  final Map<String, BluetoothDevice> found = new LinkedHashMap<>();
+                  try {
+                      Set<BluetoothDevice> bonded = btAdapter.getBondedDevices();
+                      if (bonded != null) {
+                          for (BluetoothDevice d : bonded) found.put(d.getAddress(), d);
+                      }
+                  } catch (Exception ignored) {}
+
+                  final BluetoothLeScanner scanner = btAdapter.getBluetoothLeScanner();
+                  if (scanner == null) {
+                      showDeviceDialog(found);
+                      return;
+                  }
+
+                  final ScanCallback cb = new ScanCallback() {
+                      @Override
+                      public void onScanResult(int callbackType, ScanResult result) {
+                          BluetoothDevice d = result.getDevice();
+                          if (d != null && d.getAddress() != null) found.put(d.getAddress(), d);
+                      }
+                  };
+
+                  sendJs("window.onAndroidBTError && window.onAndroidBTError('Scanning BLE devices (3s)...');");
+                  try {
+                      scanner.startScan(cb);
+                  } catch (Exception e) {
+                      showDeviceDialog(found);
+                      return;
+                  }
+
+                  mainHandler.postDelayed(() -> {
+                      try { scanner.stopScan(cb); } catch (Exception ignored) {}
+                      showDeviceDialog(found);
+                  }, 3000);
+              }
+
+              @SuppressLint("MissingPermission")
+              private void showDeviceDialog(Map<String, BluetoothDevice> found) {
+                  if (found.isEmpty()) {
+                      sendJs("window.onAndroidBTError && window.onAndroidBTError('No BLE devices found. Power on HC-05.');");
+                      return;
+                  }
+                  final List<BluetoothDevice> list = new ArrayList<>(found.values());
+                  final String[] labels = new String[list.size()];
+                  for (int i = 0; i < list.size(); i++) {
+                      BluetoothDevice d = list.get(i);
+                      String n = null;
+                      try { n = d.getName(); } catch (Exception ignored) {}
+                      labels[i] = (n != null && !n.isEmpty() ? n : "BLE Device") + " (" + d.getAddress() + ")";
+                  }
+
+                  runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
+                          .setTitle("Select BLE Robot (HC-05)")
+                          .setItems(labels, (dialog, which) -> connectBleDevice(list.get(which)))
+                          .setNegativeButton("Cancel", null)
+                          .show());
+              }
+
+              @SuppressLint("MissingPermission")
+              private void connectBleDevice(BluetoothDevice device) {
+                  disconnectGatt();
+                  String rawName = null;
+                  try { rawName = device.getName(); } catch (Exception ignored) {}
+                  final String devName = (rawName != null && !rawName.isEmpty() ? rawName : "HC-05").replace("'", "");
+
+                  BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
+                      @Override
+                      public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
+                          if (newState == BluetoothProfile.STATE_CONNECTED) {
+                              gatt.discoverServices();
+                          } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                              disconnectGatt();
+                              sendJs("window.onAndroidBTDisconnected && window.onAndroidBTDisconnected();");
+                          }
+                      }
+
+                      @Override
+                      public void onServicesDiscovered(BluetoothGatt gatt, int status) {
+                          if (status != BluetoothGatt.GATT_SUCCESS) {
+                              sendJs("window.onAndroidBTError && window.onAndroidBTError('BLE service discovery failed.');");
+                              return;
+                          }
+                          txChar = null;
+                          rxChar = null;
+
+                          for (BluetoothGattService svc : gatt.getServices()) {
+                              String su = svc.getUuid().toString().toLowerCase(Locale.ROOT);
+                              if (su.startsWith("00001800") || su.startsWith("00001801")) continue;
+                              for (BluetoothGattCharacteristic ch : svc.getCharacteristics()) {
+                                  int props = ch.getProperties();
+                                  String cu = ch.getUuid().toString().toLowerCase(Locale.ROOT);
+                                  boolean canWrite = (props & (BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0;
+                                  boolean canNotify = (props & (BluetoothGattCharacteristic.PROPERTY_NOTIFY | BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0;
+
+                                  if (cu.startsWith("0000ffe1") || cu.startsWith("6e400002") || cu.startsWith("0000fff2")) {
+                                      if (canWrite) txChar = ch;
                                   }
-                              } catch (Exception ex) {
-                                  lastErr = (ex instanceof IOException) ? (IOException) ex : new IOException(String.valueOf(ex.getMessage()));
-                                  try { if (candidate != null) candidate.close(); } catch (IOException ignored) {}
-                                  try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                                  if (cu.startsWith("0000ffe1") || cu.startsWith("6e400003") || cu.startsWith("0000fff1")) {
+                                      if (canNotify) rxChar = ch;
+                                  }
+                                  if (txChar == null && canWrite) txChar = ch;
+                                  if (rxChar == null && canNotify) rxChar = ch;
                               }
                           }
-                          if (!connected) throw (lastErr != null ? lastErr : new IOException("All RFCOMM methods failed"));"""
-          assert old in s
-          s = s.replace(old, new, 1)
-          old_err = "Could not connect to HC-05. Make sure it is powered on."
-          s = s.replace(old_err, "HC-05: \" + String.valueOf(e.getMessage()).replace('\\'', ' ') + \"", 1)
-          open(p, 'w').write(s)
-          PY
+
+                          if (txChar == null) {
+                              sendJs("window.onAndroidBTError && window.onAndroidBTError('No writable BLE UART characteristic found.');");
+                              disconnectGatt();
+                              return;
+                          }
+
+                          if (rxChar != null) {
+                              gatt.setCharacteristicNotification(rxChar, true);
+                              BluetoothGattDescriptor desc = rxChar.getDescriptor(CCCD_UUID);
+                              if (desc != null) {
+                                  desc.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                                  gatt.writeDescriptor(desc);
+                              }
+                          }
+
+                          sendJs("window.onAndroidBTConnected && window.onAndroidBTConnected('" + devName + " (BLE)');");
+                      }
+
+                      @Override
+                      public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic) {
+                          byte[] data = characteristic.getValue();
+                          if (data == null || data.length == 0) return;
+                          String chunk = new String(data, StandardCharsets.UTF_8);
+                          synchronized (rxBuffer) {
+                              rxBuffer.append(chunk);
+                              int idx;
+                              while ((idx = rxBuffer.indexOf("\n")) >= 0) {
+                                  String line = rxBuffer.substring(0, idx).replace("\r", "").trim();
+                                  rxBuffer.delete(0, idx + 1);
+                                  if (!line.isEmpty()) {
+                                      String safe = line.replace("\\", "\\\\").replace("'", "\\'");
+                                      sendJs("window.onAndroidBTLine && window.onAndroidBTLine('" + safe + "');");
+                                  }
+                              }
+                          }
+                      }
+                  };
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      btGatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
+                  } else {
+                      btGatt = device.connectGatt(this, false, gattCallback);
+                  }
+              }
+
+              @SuppressLint("MissingPermission")
+              private void disconnectGatt() {
+                  txChar = null;
+                  rxChar = null;
+                  if (btGatt != null) {
+                      try { btGatt.disconnect(); } catch (Exception ignored) {}
+                      try { btGatt.close(); } catch (Exception ignored) {}
+                      btGatt = null;
+                  }
+              }
+
+              public class RobotBridge {
+                  @JavascriptInterface
+                  public void pickAndConnect() {
+                      scanAndPickBleDevice();
+                  }
+
+                  @SuppressLint("MissingPermission")
+                  @JavascriptInterface
+                  public void send(String cmd) {
+                      if (btGatt == null || txChar == null || cmd == null) return;
+                      try {
+                          byte[] bytes = cmd.getBytes(StandardCharsets.UTF_8);
+                          int props = txChar.getProperties();
+                          if ((props & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                              txChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                          } else {
+                              txChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                          }
+                          txChar.setValue(bytes);
+                          btGatt.writeCharacteristic(txChar);
+                      } catch (Exception ignored) {}
+                  }
+
+                  @JavascriptInterface
+                  public void disconnect() {
+                      disconnectGatt();
+                      sendJs("window.onAndroidBTDisconnected && window.onAndroidBTDisconnected();");
+                  }
+
+                  @JavascriptInterface
+                  public void openBluetoothSettings() {
+                      runOnUiThread(() -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
+                  }
+
+                  @JavascriptInterface
+                  public void speak(String text) {
+                      if (ttsReady && tts != null && text != null) {
+                          tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "robolink_tts");
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void stopSpeaking() {
+                      if (tts != null) tts.stop();
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  disconnectGatt();
+                  if (tts != null) {
+                      tts.stop();
+                      tts.shutdown();
+                  }
+                  super.onDestroy();
+              }
+          }
+          JAVA
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -63,3 +392,4 @@ jobs:
         with:
           name: RoboLink-debug-apk
           path: RoboLink_Android/app/build/outputs/apk/debug/app-debug.apk
+
