@@ -17,10 +17,6 @@ jobs:
           python3 - << 'PY'
           p = 'RoboLink_Android/app/src/main/java/com/robolink/controller/MainActivity.java'
           s = open(p).read()
-          old = """            try {
-                          btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);
-                          btAdapter.cancelDiscovery();
-                          btSocket.connect();"""
           old = "            try {\n                btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);\n                btAdapter.cancelDiscovery();\n                btSocket.connect();"
           new = """            try {
                           btAdapter.cancelDiscovery();
@@ -45,10 +41,8 @@ jobs:
                           if (!connected) throw (lastErr != null ? lastErr : new IOException("All RFCOMM methods failed"));"""
           assert old in s
           s = s.replace(old, new, 1)
-          s = s.replace(
-              "Could not connect to HC-05. Make sure it is powered on.",
-              "HC-05 error: ' + (e.getMessage() != null ? e.getMessage().replace(\"'\", \"\") : 'failed') + '"
-          )
+          old_err = "Could not connect to HC-05. Make sure it is powered on."
+          s = s.replace(old_err, "HC-05: \" + String.valueOf(e.getMessage()).replace('\\'', ' ') + \"", 1)
           open(p, 'w').write(s)
           PY
       - uses: actions/setup-java@v4
