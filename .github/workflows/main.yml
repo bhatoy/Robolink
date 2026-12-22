@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip project and switch bridge to Native BLE
+      - name: Unzip project, fix landscape chat UI, and enable Native BLE
         run: |
           unzip -o "RoboLink_Android_Project (2).zip"
           echo "dependencies { implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22') }" >> RoboLink_Android/app/build.gradle
@@ -20,6 +20,21 @@ jobs:
           h = h.replace(
               "async function connectRobotBLE() {",
               "async function connectRobotBLE() {\n        if (window.AndroidBT) { window.AndroidBT.pickAndConnect(); return; }",
+              1
+          )
+          h = h.replace(
+              'id="voiceChatPanel" class="hidden p-4 sm:p-5 flex-1 flex flex-col gap-3 min-h-[340px] max-h-[65dvh]"',
+              'id="voiceChatPanel" class="hidden p-3 sm:p-4 flex-1 min-h-0 flex flex-col gap-2 overflow-hidden"',
+              1
+          )
+          h = h.replace(
+              'id="chatMessages" class="flex-1 overflow-y-auto slim-scroll space-y-2.5 pr-1"',
+              'id="chatMessages" class="flex-1 min-h-0 overflow-y-auto slim-scroll space-y-2 pr-1"',
+              1
+          )
+          h = h.replace(
+              'id="voiceModal" class="fixed inset-0 z-50 hidden items-center justify-center p-3 sm:p-5 bg-slate-950/80 backdrop-blur-sm">\n    <div class="w-full max-w-2xl rounded-3xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">',
+              'id="voiceModal" class="fixed inset-0 z-50 hidden items-center justify-center p-2 sm:p-4 bg-slate-950/80 backdrop-blur-sm">\n    <div class="w-full max-w-2xl rounded-2xl sm:rounded-3xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col h-[94dvh] sm:h-auto max-h-[94dvh]">',
               1
           )
           open(hp, 'w', encoding='utf-8').write(h)
@@ -392,4 +407,3 @@ jobs:
         with:
           name: RoboLink-debug-apk
           path: RoboLink_Android/app/build/outputs/apk/debug/app-debug.apk
-
